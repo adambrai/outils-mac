@@ -13,6 +13,18 @@ REPO="adambrai/outils-mac"
 REF="v1.1"
 # >>> empreintes (générées par tools/empreintes.sh, ne pas modifier à la main)
 MANIFEST='
+aa6b16e6f0b8dbdd6f3114c23d632bbc9fd8283fdb75281731b0b181dd5634fb  camguard/CMIO.swift
+8a118762ec6226194cae1510d955ccfe5c3faa3ceb2e648442b453d271443cad  camguard/Info.plist
+4187907a2a46423b8e0577ebe85adf26e0ddfc68578815194a145018519b1dfb  camguard/app/main.swift
+553e76715a3026a8d11e22ff05c139ccffa7857f90297d25badaeda1b2a12143  camguard/camguard-ctl
+dc9a910f95c29902961fd0c05e5777fad4cf0ad4a7d578b34c7705746cfd59af  camguard/daemon/main.swift
+5b5f751f22c4493fb7b40f834769915671e0a893d1b1fab0eff20a4f8457a628  camguard/install.sh
+82d621e28cda6d70da6839f5b87780fde9af20ea98f054a42f47ee355dbd6a45  camguard/iphone/creer-profil.sh
+4e417261c2964c626fc42e54b0812ed502116d696bea799d7ad990e6a57bbcbf  camguard/uninstall.sh
+fbcb786a27c3eba1c4105ccd5d23ca32c18a4321b0764d36ba046c629562137f  vibreur/build.sh
+f997c2a312d257f84f1725eb16b4444577f0cab6abe5584efc3402aba3407606  vibreur/install.sh
+3249c4b73e16aeb3c2ee2b1012ed296d5a66a4fc82d3dfea69c466b871989f39  vibreur/main.swift
+08e3f59e46ac57aa74d07c897029e48f31b2118018b3dc023e705456d058b9dc  vibreur/uninstall.sh
 '
 # <<< empreintes
 B=$'\033[1m'; G=$'\033[32m'; Y=$'\033[33m'; R=$'\033[31m'; N=$'\033[0m'
