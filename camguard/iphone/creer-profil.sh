@@ -5,6 +5,7 @@
 # ⚠︎ allowCamera exige un iPhone SUPERVISÉ (Apple Configurator, effacement de l'iPhone).
 #   Sur un iPhone perso normal, utilise plutôt Temps d'écran → Restrictions → Appareil photo.
 set -euo pipefail
+umask 077
 cd "$(dirname "$0")"
 
 read -r -s -p "Mot de passe pour pouvoir retirer le profil (réactiver la caméra) : " P1; echo

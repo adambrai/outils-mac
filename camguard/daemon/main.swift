@@ -2,68 +2,315 @@ import Foundation
 import CoreMediaIO
 import Darwin
 
-// CamGuard root daemon. Started by launchd at boot (before any login), always restarted.
-// While the state is "blocked" (the default, and forced at every boot), it kills the
-// camera driver processes the moment any camera starts, whoever asked for it:
-// apps, browsers, scripts or macOS itself.
+// camguardd: CamGuard's root daemon. launchd starts it at boot, before any login, and keeps it alive.
+// The state is forced to "blocked" at every boot. While blocked:
 //
-// Detection: CoreMediaIO change callbacks (instant) + a 100 ms scan as a safety net.
-// Kill: direct kill(2) by PID, no subprocess.
-// Unknown driver: if a camera keeps running after the kill, every process of the
-// camera driver account (_cmiodalassistants) is killed, then an alert is raised.
+//  1. Prevention: the macOS camera driver jobs are disabled and unloaded in launchd, so nothing can
+//     start them. Used only if a one-time self-test proves launchd also lets us load them back
+//     (System Integrity Protection may refuse); otherwise CamGuard relies on 2 and 3.
+//  2. Enforcement, independent of CoreMediaIO: every 100 ms, every process of the camera driver
+//     account (_cmiodalassistants) and every known camera provider is killed.
+//  3. Detection: a child process (--watch) follows the cameras through CoreMediaIO and reports a
+//     running camera at once. A fresh --probe every 5 s checks the child's view and restarts the
+//     child when it is stale. The daemon itself never exits on purpose.
+//
+// Modes: (none) daemon · --watch child · --probe one-shot check · --targets dry run (lists what
+// would be killed, kills nothing).
 
 setvbuf(stdout, nil, _IOLBF, 0)
 func log(_ s: String) { print("\(Date()) \(s)") }
 
-let knownProcs: Set<String> = ["appleh13camerad", "appleh16camerad", "cameracaptured", "VDCAssistant",
-                               "AppleCameraAssistant", "UVCAssistant", "ContinuityCaptureAgent"]
-let driverUID: uid_t? = getpwnam("_cmiodalassistants").map { $0.pointee.pw_uid }
-let q = DispatchQueue(label: "camguardd")
-
 // MARK: - Processes
 
-struct Proc { let pid: pid_t; let name: String; let uid: uid_t }
+let knownProcs: Set<String> = [
+    "appleh13camerad", "appleh16camerad", "cameracaptured", "cameraispd", "VDCAssistant",
+    "AppleCameraAssistant", "UVCAssistant", "ContinuityCaptureAgent",
+    "com.apple.cmio.videodriverkithostextension", "com.apple.cmio.uvcassistantextension",
+]
+// Generic helpers that also run under the driver account but never touch a camera.
+let genericHelpers: Set<String> = ["distnoted", "cfprefsd", "trustd", "secinitd", "containermanagerd", "com.apple.geod"]
+let driverUID: uid_t? = getpwnam("_cmiodalassistants").map { $0.pointee.pw_uid }
+
+struct Proc { let pid: pid_t; let name: String; let uid: uid_t; let start: UInt64 }
+
+func bsdInfo(_ pid: pid_t) -> (uid: uid_t, start: UInt64)? {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+    return (info.pbi_uid, info.pbi_start_tvsec &* 1_000_000 &+ info.pbi_start_tvusec)
+}
 
 func allProcs() -> [Proc] {
     let n = proc_listallpids(nil, 0)
     guard n > 0 else { return [] }
-    var pids = [pid_t](repeating: 0, count: Int(n) + 64)
+    var pids = [pid_t](repeating: 0, count: Int(n) + 256)
     let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+    guard count > 0 else { return [] }
     var out: [Proc] = []
     var path = [CChar](repeating: 0, count: 4096)
-    for pid in pids.prefix(Int(max(count, 0))) where pid > 1 {
-        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { continue }
-        let name = (String(cString: path) as NSString).lastPathComponent
-        var info = proc_bsdinfo()
-        let sz = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size))
-        out.append(Proc(pid: pid, name: name, uid: sz > 0 ? info.pbi_uid : uid_t.max))
+    for pid in pids.prefix(min(Int(count), pids.count)) where pid > 1 && pid != getpid() {
+        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0, let info = bsdInfo(pid) else { continue }
+        out.append(Proc(pid: pid, name: (String(cString: path) as NSString).lastPathComponent, uid: info.uid, start: info.start))
     }
     return out
 }
 
+/// all = false: every driver-account process except the generic helpers, plus known providers.
+/// all = true (escalation): every driver-account process, helpers included.
+func isTarget(_ p: Proc, all: Bool) -> Bool {
+    if knownProcs.contains(p.name) { return true }
+    guard let d = driverUID, p.uid == d else { return false }
+    return all || !genericHelpers.contains(p.name)
+}
+
 @discardableResult
-func killWhere(_ match: (Proc) -> Bool) -> [String] {
+func killTargets(all: Bool = false) -> [String] {
     var killed: [String] = []
-    for p in allProcs() where match(p) {
+    for p in allProcs() where isTarget(p, all: all) {
+        // The PID may have been reused since the listing: only kill the very same process.
+        guard let now = bsdInfo(p.pid), now.uid == p.uid, now.start == p.start else { continue }
         if kill(p.pid, SIGKILL) == 0 { killed.append(p.name) }
     }
     return killed
 }
 
-func killKnown() -> [String] { killWhere { knownProcs.contains($0.name) } }
-// Generic helpers that also run under the driver account but never touch the camera.
-let genericHelpers: Set<String> = ["distnoted", "cfprefsd", "trustd", "secinitd", "containermanagerd", "com.apple.geod"]
-func killAllDrivers() -> [String] {
-    guard let uid = driverUID else { return [] }
-    return killWhere { ($0.uid == uid && !genericHelpers.contains($0.name)) || knownProcs.contains($0.name) }
+// MARK: - Files
+
+func atomicWrite(_ text: String, to path: String, mode: mode_t = 0o644) {
+    let tmp = path + ".tmp"
+    unlink(tmp)
+    guard FileManager.default.createFile(atPath: tmp, contents: Data(text.utf8),
+                                         attributes: [.posixPermissions: Int(mode)]) else { return }
+    chown(tmp, 0, 0)
+    rename(tmp, path)
 }
 
-// Ground truth: after a driver is killed, this process's CoreMediaIO view can keep saying
-// "running" for a while (nobody is left to update it). A fresh process asks again.
-// nil = inconclusive (timeout, or no camera visible yet): never treated as off or as a failure.
-func probe() -> [String]? {
+func recordEvent(_ level: String, _ text: String) {
+    let fm = FileManager.default
+    if let size = (try? fm.attributesOfItem(atPath: eventsFile))?[.size] as? NSNumber, size.intValue > 256 * 1024 {
+        rename(eventsFile, eventsFile + ".1")
+    }
+    if !fm.fileExists(atPath: eventsFile) {
+        fm.createFile(atPath: eventsFile, contents: nil, attributes: [.posixPermissions: 0o644])
+        chown(eventsFile, 0, 0)
+    }
+    let line = "\(Int(Date().timeIntervalSince1970))|\(level)|\(sanitize(text, max: 200))\n"
+    if let h = FileHandle(forWritingAtPath: eventsFile) {
+        h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close()
+    }
+}
+
+// MARK: - launchd prevention
+
+let systemJobs = ["com.apple.appleh13camerad", "com.apple.appleh16camerad", "com.apple.cameracaptured",
+                  "com.apple.cameraispd", "com.apple.cmio.VDCAssistant", "com.apple.cmio.uvcassistantextension",
+                  "com.apple.cmio.videodriverkithostextension"]
+let userJobs = ["com.apple.cmio.ContinuityCaptureAgent", "com.apple.cmio.LaunchCMIOUserExtensionsAgent"]
+let preventionFile = stateDir + "/prevention"   // "<ok|unsupported> <macOS build>", from the self-test
+
+@discardableResult
+func launchctl(_ args: [String]) -> Int32 {
     let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/local/libexec/camguardd")
+    p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    p.arguments = args
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return -1 }
+    let deadline = Date().addingTimeInterval(10)
+    while p.isRunning && Date() < deadline { usleep(20_000) }
+    if p.isRunning { p.terminate(); return -2 }
+    return p.terminationStatus
+}
+
+func loaded(_ target: String) -> Bool { launchctl(["print", target]) == 0 }
+
+func consoleUID() -> uid_t? {
+    var st = stat()
+    guard stat("/dev/console", &st) == 0, st.st_uid != 0 else { return nil }
+    return st.st_uid
+}
+
+func osBuild() -> String {
+    var size = 0
+    sysctlbyname("kern.osversion", nil, &size, nil, 0)
+    var buf = [CChar](repeating: 0, count: max(size, 1))
+    sysctlbyname("kern.osversion", &buf, &size, nil, 0)
+    return String(cString: buf)
+}
+
+/// Can we unload an Apple camera job AND load it back? Tested once per macOS build on a legacy
+/// driver (VDCAssistant), and only trusted if both steps work. Never retried after a failure on
+/// the same build, so a refusal can never leave a camera driver unloaded twice.
+func preventionSelfTest() -> String {
+    let build = osBuild()
+    let saved = ((try? String(contentsOfFile: preventionFile, encoding: .utf8)) ?? "").split(separator: " ").map(String.init)
+    if saved.count == 2, saved[1].trimmingCharacters(in: .whitespacesAndNewlines) == build, ["ok", "unsupported"].contains(saved[0]) {
+        return saved[0]
+    }
+    let label = "com.apple.cmio.VDCAssistant", target = "system/\(label)"
+    let plist = "/System/Library/LaunchDaemons/\(label).plist"
+    var result = "unsupported"
+    if FileManager.default.fileExists(atPath: plist), loaded(target),
+       launchctl(["bootout", target]) == 0, !loaded(target) {
+        if launchctl(["bootstrap", "system", plist]) == 0, loaded(target) {
+            result = "ok"
+        } else {
+            log("ATTENTION : \(label) n'a pas pu être rechargé, il reviendra au prochain redémarrage")
+        }
+    }
+    atomicWrite("\(result) \(build)\n", to: preventionFile)
+    return result
+}
+
+/// on = true: disable + unload every camera driver job. on = false: enable + load them back.
+/// Returns "done/total" for the jobs that ended in the wanted state.
+func applyPrevention(_ on: Bool, guiUID: uid_t?) -> (done: Int, total: Int) {
+    var done = 0, total = 0
+    func handle(_ domain: String, _ label: String, _ plist: String) {
+        guard FileManager.default.fileExists(atPath: plist) else { return }
+        total += 1
+        let target = "\(domain)/\(label)"
+        if on {
+            launchctl(["disable", target])
+            if loaded(target) { launchctl(["bootout", target]) }
+            if !loaded(target) { done += 1 }
+        } else {
+            launchctl(["enable", target])
+            if !loaded(target) { launchctl(["bootstrap", domain, plist]) }
+            if loaded(target) { done += 1 }
+        }
+    }
+    for l in systemJobs { handle("system", l, "/System/Library/LaunchDaemons/\(l).plist") }
+    if let u = guiUID { for l in userJobs { handle("gui/\(u)", l, "/System/Library/LaunchAgents/\(l).plist") } }
+    return (done, total)
+}
+
+// MARK: - Daemon state (only touched on q)
+
+let q = DispatchQueue(label: "camguardd")
+let pq = DispatchQueue(label: "camguardd.prevention")
+var selfPath = "/Library/PrivilegedHelperTools/camguardd"
+
+var currentBlocked: Bool? = nil
+var preventionMode = "untested"      // ok | unsupported | untested
+var preventionActive = false
+var preventionSummary = "-"
+var preventionUID: uid_t? = nil
+
+var watcher: Process? = nil
+var watcherStarts = 0
+var lastWatcherStart = Date.distantPast
+var lastBeat = Date.distantPast
+var watcherDevices = -1
+var probeDevices = -1
+var probing = false
+var lastProbeAt = Date.distantPast
+var probeFailures = 0
+
+var episode = false
+var episodeStart = Date.distantPast
+var stage = 0
+var killsTotal = 0
+var lastKillAt: Date? = nil
+var lastKillLog = Date.distantPast
+var lastStatus = Date.distantPast
+var lastConsoleCheck = Date.distantPast
+
+func ownPath() -> String {
+    var buf = [CChar](repeating: 0, count: 4096)
+    return proc_pidpath(getpid(), &buf, UInt32(buf.count)) > 0 ? String(cString: buf) : selfPath
+}
+
+// MARK: - Watcher child
+
+final class LineReader {
+    private var buf = Data()
+    private let onLine: (String) -> Void
+    init(_ onLine: @escaping (String) -> Void) { self.onLine = onLine }
+    func feed(_ d: Data) {
+        buf.append(d)
+        while let i = buf.firstIndex(of: 0x0A) {
+            let line = String(decoding: buf[buf.startIndex..<i], as: UTF8.self)
+            buf.removeSubrange(buf.startIndex...i)
+            onLine(line)
+        }
+        if buf.count > 65_536 { buf.removeAll() }
+    }
+}
+
+func restartWatcher(reason: String) {
+    if let w = watcher, w.isRunning { kill(w.processIdentifier, SIGKILL) }
+    watcher = nil
+    watcherDevices = -1
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: selfPath)
+    p.arguments = ["--watch"]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = FileHandle.nullDevice
+    let reader = LineReader { line in q.async { handleWatcherLine(line) } }
+    pipe.fileHandleForReading.readabilityHandler = { h in
+        let d = h.availableData
+        if d.isEmpty { h.readabilityHandler = nil } else { reader.feed(d) }
+    }
+    lastWatcherStart = Date()
+    lastBeat = Date()
+    do { try p.run() } catch { log("observateur impossible à lancer : \(error)"); return }
+    watcher = p
+    watcherStarts += 1
+    if watcherStarts > 1 { log("observateur relancé : \(reason)") }
+}
+
+/// "S <device count> <running camera names separated by |>"
+func handleWatcherLine(_ line: String) {
+    let parts = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: false)
+    guard parts.count >= 2, parts[0] == "S", let n = Int(parts[1]) else { return }
+    lastBeat = Date()
+    watcherDevices = n
+    let names = parts.count == 3 ? parts[2].split(separator: "|").map(String.init) : []
+    if names.isEmpty { episode = false; stage = 0 } else { cameraRunning(names, source: "instantané") }
+}
+
+func cameraRunning(_ names: [String], source: String) {
+    guard currentBlocked == true else { return }
+    let killed = killTargets()
+    noteKills(killed)
+    let now = Date()
+    let list = names.joined(separator: ", ")
+    if !episode {
+        episode = true; episodeStart = now; stage = 0
+        recordEvent("info", "Accès caméra bloqué : \(list)")
+        log("bloqué (\(source)) : \(list) ; coupé : \(killed.joined(separator: " "))")
+        return
+    }
+    let age = now.timeIntervalSince(episodeStart)
+    if stage == 0 && age > 1 {
+        // Still reported after a second: cut everything under the driver account and get a
+        // fresh view (a stale view keeps saying "running" for a camera that is already off).
+        stage = 1
+        let k = killTargets(all: true)
+        noteKills(k)
+        restartWatcher(reason: "caméra encore signalée active")
+        recordEvent("warn", "Caméra toujours signalée active, coupure renforcée : \(list)")
+        log("ESCALADE : \(list) ; coupé : \(k.joined(separator: " "))")
+    } else if stage == 1 && age > 4 {
+        stage = 2
+        recordEvent("alert", "Impossible de couper \(list). Couvre la caméra.")
+        log("ALERTE : impossible de couper \(list)")
+    }
+}
+
+func noteKills(_ k: [String]) {
+    guard !k.isEmpty else { return }
+    killsTotal += k.count
+    lastKillAt = Date()
+}
+
+// MARK: - Probe (fresh process, fresh CoreMediaIO view)
+
+func probe() -> (devices: Int, running: [String])? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: selfPath)
     p.arguments = ["--probe"]
     let pipe = Pipe()
     p.standardOutput = pipe
@@ -71,173 +318,214 @@ func probe() -> [String]? {
     guard (try? p.run()) != nil else { return nil }
     let deadline = Date().addingTimeInterval(5)
     while p.isRunning && Date() < deadline { usleep(10_000) }
-    if p.isRunning { p.terminate(); return nil }
-    let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    if p.isRunning { kill(p.processIdentifier, SIGKILL); return nil }
+    let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
     var lines = out.split(separator: "\n").map(String.init)
-    guard let first = lines.first, first.hasPrefix("#"), first != "#0" else { return nil }
+    guard let first = lines.first, first.hasPrefix("#"), let n = Int(first.dropFirst()) else { return nil }
     lines.removeFirst()
-    return lines
+    return (n, lines)
 }
 
-// MARK: - Events for the menu bar app
-
-func recordEvent(_ text: String) {
-    let line = "\(Int(Date().timeIntervalSince1970))|\(text.replacingOccurrences(of: "\n", with: " "))\n"
-    if let h = FileHandle(forWritingAtPath: eventsFile) {
-        h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
+func handleProbe(_ r: (devices: Int, running: [String])?) {
+    guard let r else {
+        probeFailures += 1
+        if probeFailures % 12 == 1 { log("sonde sans réponse (\(probeFailures))") }
+        return
+    }
+    probeFailures = 0
+    probeDevices = r.devices
+    if !r.running.isEmpty && currentBlocked == true && !episode {
+        // The child did not report it: its view is stale.
+        recordEvent("warn", "Caméra active non signalée par l'observateur : \(r.running.joined(separator: ", "))")
+        cameraRunning(r.running, source: "chien de garde")
+        restartWatcher(reason: "caméra active manquée")
+        return
+    }
+    if Date().timeIntervalSince(lastWatcherStart) > 3, watcherDevices >= 0, r.devices != watcherDevices {
+        restartWatcher(reason: "vue périmée (\(watcherDevices) caméra(s) contre \(r.devices))")
     }
 }
 
-// MARK: - Enforcement
+// MARK: - State and prevention
 
-var episode = false          // a camera was reported running and we cut it
-var stale = false            // fresh probe said it is actually off: old report, ignore
-var stage = 0                // 0 normal, 1 unknown driver cut, 2 alert raised
-var lastProbe = Date.distantPast
-var probing = false
-var lastSweep = Date.distantPast
-var watched = Set<CMIOObjectID>()
-
-var tickCount = 0
-var lastQuietLog = Date.distantPast
-var lastWatchdog = Date()
-
-func check(_ source: String) {
-    guard readState() == "blocked" else { episode = false; return }
-
-    // Layer 1, independent of CoreMediaIO: while blocked, no camera driver may live.
-    // launchd only restarts them when something asks for a camera, so this kills every attempt.
-    tickCount += 1
-    if source == "scan" && tickCount % 2 == 0 {
-        let k = killKnown()
-        if !k.isEmpty && Date().timeIntervalSince(lastQuietLog) > 30 {
-            lastQuietLog = Date()
-            log("pilotes caméra relancés puis coupés : \(k.joined(separator: " "))")
+func syncState() {
+    let raw = rawState()
+    let s = readState(raw)
+    if s.blocked && raw.hasPrefix("allowed") {
+        atomicWrite("blocked\n", to: stateFile)
+        recordEvent("info", "Autorisation terminée : caméra rebloquée")
+        log("autorisation expirée : bloqué")
+    }
+    if currentBlocked != s.blocked {
+        currentBlocked = s.blocked
+        episode = false; stage = 0
+        if s.blocked {
+            log("état : bloqué")
+        } else {
+            let until = s.allowUntil > 0 ? "jusqu'à \(Date(timeIntervalSince1970: s.allowUntil))" : "jusqu'au redémarrage"
+            log("état : autorisé \(until)")
         }
+        schedulePrevention()
     }
+}
 
-    // Layer 3: every 5 s a fresh process checks the truth. If it sees a running camera that
-    // this process missed, our CoreMediaIO view is stale: cut, then restart with a fresh view.
-    if source == "scan" && !probing && !episode && Date().timeIntervalSince(lastWatchdog) > 5 {
-        lastWatchdog = Date()
-        probing = true
-        DispatchQueue.global().async {
-            let result = probe()
-            q.async {
-                probing = false
-                guard readState() == "blocked", let real = result, !real.isEmpty,
-                      runningCameras(cmioDevices()).isEmpty else { return }
-                _ = killAllDrivers()
-                recordEvent(real.joined(separator: ", "))
-                log("CHIEN DE GARDE : \(real.joined(separator: ", ")) active mais non vue, coupée ; redémarrage du service")
-                exit(1)   // launchd restarts us with a fresh CoreMediaIO view
+func schedulePrevention() {
+    guard preventionMode == "ok", let blocked = currentBlocked else { return }
+    let uid = consoleUID()
+    preventionUID = uid
+    pq.async {
+        let r = applyPrevention(blocked, guiUID: uid)
+        q.async {
+            preventionActive = blocked && r.done == r.total
+            preventionSummary = "\(r.done)/\(r.total)"
+            log("prévention : pilotes \(blocked ? "déchargés" : "rechargés") \(r.done)/\(r.total)")
+            if !blocked && r.done < r.total {
+                recordEvent("warn", "Caméra autorisée, mais certains pilotes ne sont pas revenus : redémarre le Mac si elle ne marche pas.")
             }
         }
     }
+}
 
-    // Layer 2: CoreMediaIO detection (instant callbacks + scan).
-    let devices = cmioDevices()
-    watch(devices)
-    let cams = runningCameras(devices)
+func writeStatus() {
+    let s = readState()
+    let prevention = preventionMode == "ok" ? (preventionActive ? "on" : "off") : preventionMode
+    let text = """
+    updated=\(Int(Date().timeIntervalSince1970))
+    pid=\(getpid())
+    state=\(s.blocked ? "blocked" : "allowed")
+    allow_until=\(Int(s.allowUntil))
+    devices_watch=\(watcherDevices)
+    devices_probe=\(probeDevices)
+    prevention=\(prevention)
+    prevention_jobs=\(preventionSummary)
+    kills=\(killsTotal)
+    last_kill=\(lastKillAt.map { Int($0.timeIntervalSince1970) } ?? 0)
+    watcher_restarts=\(max(0, watcherStarts - 1))
 
-    guard !cams.isEmpty else {
-        episode = false; stale = false; stage = 0
-        if devices.isEmpty, Date().timeIntervalSince(lastSweep) > 2 {
-            lastSweep = Date()          // detection unavailable: keep the drivers down anyway
-            _ = killKnown()
-        }
-        return
-    }
+    """
+    atomicWrite(text, to: statusFile)
+}
 
-    // Always kill: this also catches drivers that launchd restarts during the episode.
-    let killed = killKnown()
-    let names = cams.joined(separator: ", ")
+func tick() {
+    syncState()
     let now = Date()
 
-    if !episode {
-        episode = true; lastProbe = now
-        recordEvent(names)
-        log("bloqué (\(source)) : \(names) ; coupé : \(killed.joined(separator: " "))")
-        return
-    }
-    guard !stale, now.timeIntervalSince(lastProbe) >= 0.7 else { return }
-
-    // Still reported running: check with a fresh process whether it really is.
-    // Runs off the main queue so the kills above never wait for it.
-    guard !probing else { return }
-    probing = true
-    DispatchQueue.global().async {
-        let result = probe()
-        q.async { probing = false; lastProbe = Date(); handleProbe(result) }
-    }
-}
-
-func handleProbe(_ result: [String]?) {
-    guard episode, !stale, let real = result else { return }
-    if real.isEmpty {
-        stale = true
-        log("vérifié : caméra bien coupée (ancien signal ignoré)")
-    } else if stage == 0 {
-        stage = 1
-        let k = killAllDrivers()
-        recordEvent("!Pilote caméra inconnu coupé de force (\(real.joined(separator: ", ")))")
-        log("ESCALADE : \(real.joined(separator: ", ")) toujours active, coupé : \(k.joined(separator: " "))")
-    } else if stage == 1 {
-        stage = 2
-        _ = killAllDrivers()
-        recordEvent("!ALERTE : impossible de couper \(real.joined(separator: ", ")). Couvre la caméra.")
-        log("ALERTE : impossible de couper \(real.joined(separator: ", "))")
-    } else {
-        _ = killAllDrivers()
-    }
-}
-
-// Instant notifications: a camera starts/stops, or a camera is plugged/unplugged.
-func watch(_ devices: [CMIOObjectID]) {
-    for id in devices where !watched.contains(id) {
-        var a = addr(kCMIODevicePropertyDeviceIsRunningSomewhere,
-                     UInt32(kCMIOObjectPropertyScopeWildcard), UInt32(kCMIOObjectPropertyElementWildcard))
-        if CMIOObjectAddPropertyListenerBlock(id, &a, q, { _, _ in check("instantané") }) == 0 {
-            watched.insert(id)
+    // Layer 2: while blocked, no camera driver may live, whatever CoreMediaIO says.
+    if currentBlocked == true {
+        let k = killTargets()
+        noteKills(k)
+        if !k.isEmpty && now.timeIntervalSince(lastKillLog) > 30 {
+            lastKillLog = now
+            log("pilotes caméra relancés puis coupés : \(k.joined(separator: " ")) (total \(killsTotal))")
         }
     }
-    watched = watched.intersection(devices)
+
+    // Layer 3: the watcher must be alive and talking.
+    if (watcher?.isRunning != true || now.timeIntervalSince(lastBeat) > 2), now.timeIntervalSince(lastWatcherStart) > 1 {
+        restartWatcher(reason: watcher?.isRunning == true ? "muet depuis 2 s" : "arrêté")
+    }
+    if !probing && now.timeIntervalSince(lastProbeAt) > 5 {
+        lastProbeAt = now
+        probing = true
+        DispatchQueue.global().async {
+            let r = probe()
+            q.async { probing = false; handleProbe(r) }
+        }
+    }
+
+    // A different user at the console gets the same treatment for their session's camera jobs.
+    if now.timeIntervalSince(lastConsoleCheck) > 5 {
+        lastConsoleCheck = now
+        if preventionMode == "ok", consoleUID() != preventionUID { schedulePrevention() }
+    }
+
+    if now.timeIntervalSince(lastStatus) >= 1 {
+        lastStatus = now
+        writeStatus()
+    }
 }
 
-// MARK: - Boot
+// MARK: - Modes
 
-if CommandLine.arguments.contains("--probe") {
+func runProbe() -> Never {
     let devices = cmioDevices()
     print("#\(devices.count)")
-    for name in runningCameras(devices) { print(name) }
+    for name in runningCameras(devices) { print(sanitize(name)) }
     exit(0)
 }
 
-let fm = FileManager.default
-try? fm.createDirectory(atPath: stateDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
-try? "blocked\n".write(toFile: stateFile, atomically: true, encoding: .utf8)
-if !fm.fileExists(atPath: eventsFile) { fm.createFile(atPath: eventsFile, contents: nil) }
-for f in [stateFile, eventsFile] {
-    try? fm.setAttributes([.posixPermissions: 0o644, .ownerAccountID: 0, .groupOwnerAccountID: 0], ofItemAtPath: f)
+let wq = DispatchQueue(label: "camguardd.watch")
+var wWatched = Set<CMIOObjectID>()
+var wTimer: DispatchSourceTimer? = nil
+
+func wReport() {
+    let devices = cmioDevices()
+    for id in devices where !wWatched.contains(id) {
+        var a = addr(kCMIODevicePropertyDeviceIsRunningSomewhere,
+                     UInt32(kCMIOObjectPropertyScopeWildcard), UInt32(kCMIOObjectPropertyElementWildcard))
+        if CMIOObjectAddPropertyListenerBlock(id, &a, wq, { _, _ in wReport() }) == 0 { wWatched.insert(id) }
+    }
+    wWatched.formIntersection(devices)
+    let running = runningCameras(devices).map { sanitize($0) }
+    print("S \(devices.count) \(running.joined(separator: "|"))")
 }
 
-// Let CoreMediaIO deliver its notifications on its own thread instead of the main run loop,
-// so our view of the cameras stays current (it froze at boot without this).
-var rlAddr = addr(0x726E6C70)   // kCMIOHardwarePropertyRunLoop ('rnlp')
-var noRunLoop: CFRunLoop? = nil
-CMIOObjectSetPropertyData(CMIOObjectID(kCMIOObjectSystemObject), &rlAddr, 0, nil,
-                          UInt32(MemoryLayout<CFRunLoop?>.size), &noRunLoop)
-
-q.sync {
-    _ = killKnown()
-    var sysAddr = addr(kCMIOHardwarePropertyDevices)
-    CMIOObjectAddPropertyListenerBlock(CMIOObjectID(kCMIOObjectSystemObject), &sysAddr, q) { _, _ in check("nouvelle caméra") }
-    watch(cmioDevices())
-    log("camguardd démarré, état bloqué, \(cmioDevices().count) caméras surveillées en direct")
+func runWatcher() -> Never {
+    cmioUseOwnThread()
+    var sys = addr(kCMIOHardwarePropertyDevices)
+    _ = CMIOObjectAddPropertyListenerBlock(CMIOObjectID(kCMIOObjectSystemObject), &sys, wq) { _, _ in wReport() }
+    let t = DispatchSource.makeTimerSource(queue: wq)
+    t.schedule(deadline: .now(), repeating: .milliseconds(100), leeway: .milliseconds(20))
+    t.setEventHandler {
+        if getppid() == 1 { exit(0) }   // the daemon is gone: do not linger
+        wReport()
+    }
+    t.resume()
+    wTimer = t
+    RunLoop.main.run()
+    exit(0)
 }
 
-let timer = DispatchSource.makeTimerSource(queue: q)
-timer.schedule(deadline: .now(), repeating: .milliseconds(100), leeway: .milliseconds(20))
-timer.setEventHandler { check("scan") }
-timer.resume()
-RunLoop.main.run()   // keeps the main run loop alive too, for anything CoreMediaIO schedules there
+func runDaemon() -> Never {
+    let fm = FileManager.default
+    try? fm.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+    chown(stateDir, 0, 0)
+    chmod(stateDir, 0o755)
+    atomicWrite("blocked\n", to: stateFile)
+    if !fm.fileExists(atPath: eventsFile) { fm.createFile(atPath: eventsFile, contents: nil) }
+    chown(eventsFile, 0, 0)
+    chmod(eventsFile, 0o644)
+    selfPath = ownPath()
+
+    q.sync {
+        restartWatcher(reason: "démarrage")
+        log("camguardd démarré (pid \(getpid())), état bloqué")
+    }
+    pq.async {
+        let mode = preventionSelfTest()
+        q.async {
+            preventionMode = mode
+            log(mode == "ok" ? "prévention par launchd : disponible"
+                             : "prévention par launchd : refusée par macOS, protection par coupure seule")
+            schedulePrevention()
+        }
+    }
+
+    let timer = DispatchSource.makeTimerSource(queue: q)
+    timer.schedule(deadline: .now(), repeating: .milliseconds(100), leeway: .milliseconds(10))
+    timer.setEventHandler { tick() }
+    timer.resume()
+    withExtendedLifetime(timer) { dispatchMain() }
+}
+
+let args = CommandLine.arguments
+if args.contains("--probe") {
+    runProbe()
+} else if args.contains("--watch") {
+    runWatcher()
+} else if args.contains("--targets") {
+    for p in allProcs() where isTarget(p, all: false) { print("\(p.pid)\t\(p.uid)\t\(p.name)") }
+    exit(0)
+} else {
+    runDaemon()
+}

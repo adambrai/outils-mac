@@ -56,17 +56,24 @@ Pas de son, pas de bannière, juste un petit *bzz* sous les doigts… ou pas, ç
 
 <img src="captures/camguard-menu.png" width="340" align="right" alt="Menu de CamGuard">
 
-Un service tourne en root dès le démarrage du Mac. Dès qu'une caméra s'allume (app, navigateur, script ou macOS lui-même), il coupe les pilotes caméra. Pour la réautoriser, il faut le mot de passe admin. La rebloquer est instantané.
+Un service tourne en root dès le démarrage du Mac, avant même l'ouverture de session. Tant que la caméra est bloquée :
 
-- icône dans la barre des menus : état, nombre de tentatives bloquées, bouton Autoriser / Bloquer
-- notification à chaque tentative bloquée
+1. **il désactive les pilotes caméra de macOS** dans launchd, donc aucune app ne peut les démarrer (seulement si macOS le permet : un test le vérifie une fois, sinon CamGuard passe au point 2) ;
+2. **il coupe toutes les 100 ms** chaque processus du compte système des caméras ;
+3. **il surveille les caméras** en direct, avec une seconde vérification indépendante toutes les 5 secondes.
+
+Pour réautoriser la caméra (15 min, 1 h ou jusqu'au redémarrage), il faut le mot de passe admin. La rebloquer est instantané, et elle se rebloque toute seule au redémarrage.
+
+- icône dans la barre des menus : état, tentatives bloquées, alerte si la protection s'arrête ou ne voit plus la caméra
 - bonus : `camguard/iphone/creer-profil.sh` crée un profil qui désactive la caméra d'un iPhone **supervisé**
 
 **⚠️ À lire avant**
-- Le service tourne en **root** et tue des processus système d'Apple (`appleh16camerad`, `cameracaptured`, `VDCAssistant`…). Lis le code avant de l'installer.
-- `install.sh` ajoute une règle `sudoers` qui permet de **bloquer** la caméra sans mot de passe (jamais de l'autoriser).
+- Le service tourne en **root**, désactive et coupe des services système d'Apple (`appleh16camerad`, `cameracaptured`…). Lis le code avant de l'installer.
+- **Désinstalle toujours avec la commande de désinstallation** : c'est elle qui remet les pilotes caméra en service. Si tu supprimes les fichiers à la main, la caméra peut rester coupée.
+- `install.sh` ajoute une règle `sudoers` qui permet à tout compte du Mac de **bloquer** la caméra sans mot de passe (jamais de l'autoriser).
 - L'app remet à zéro les autorisations caméra de macOS (`tccutil reset Camera`) quand elle bloque : tes apps redemanderont l'accès.
-- **Aucun logiciel ne remplace un cache physique.** Une ancienne version a déjà laissé passer la caméra. Si le voyant vert est allumé, quelqu'un peut te voir.
+- Un programme malveillant qui tourne déjà sous ton compte **pendant** l'installation pourrait la détourner : installe depuis un Mac sain.
+- **Aucun logiciel ne remplace un cache physique.** Si le voyant vert est allumé, quelqu'un peut te voir.
 
 <br clear="right">
 

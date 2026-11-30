@@ -4,9 +4,17 @@
 #   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/adambrai/outils-mac/main/install.sh)"
 #
 # Options : --vibreur (seulement Vibreur), --camguard (seulement CamGuard), --tout (les deux, sans question)
+#
+# Le script installe toujours la version figée REF ci-dessous (pas la branche main en cours de
+# modification) et vérifie l'empreinte SHA-256 de chaque fichier avant de compiler quoi que ce soit.
 set -euo pipefail
 
 REPO="adambrai/outils-mac"
+REF="v1.1"
+# >>> empreintes (générées par tools/empreintes.sh, ne pas modifier à la main)
+MANIFEST='
+'
+# <<< empreintes
 B=$'\033[1m'; G=$'\033[32m'; Y=$'\033[33m'; R=$'\033[31m'; N=$'\033[0m'
 say()  { echo "${B}→ $*${N}"; }
 ok()   { echo "${G}✓ $*${N}"; }
@@ -53,11 +61,21 @@ SRC=""
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "$(dirname "${BASH_SOURCE[0]}")/vibreur/main.swift" ]; then
   SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 else
-  say "Téléchargement depuis GitHub"
+  say "Téléchargement de la version $REF"
   TMP="$(mktemp -d)"
   trap 'rm -rf "$TMP"' EXIT
-  curl -fsSL "https://github.com/$REPO/archive/refs/heads/main.tar.gz" | tar -xz -C "$TMP"
-  SRC="$TMP/outils-mac-main"
+  curl -fsSL "https://github.com/$REPO/archive/refs/tags/$REF.tar.gz" | tar -xz -C "$TMP"
+  SRC="$(echo "$TMP"/outils-mac-*)"
+  [ -d "$SRC" ] || die "Archive inattendue."
+  say "Vérification des empreintes"
+  bad=0
+  while read -r sum file; do
+    [ -n "${file:-}" ] || continue
+    got="$(shasum -a 256 "$SRC/$file" 2>/dev/null | cut -d' ' -f1 || true)"
+    [ "$got" = "$sum" ] || { warn "$file ne correspond pas à la version $REF"; bad=1; }
+  done <<< "$MANIFEST"
+  [ $bad -eq 0 ] || die "Fichiers différents de la version publiée : installation annulée."
+  ok "Fichiers conformes à la version $REF"
 fi
 
 # --- Vibreur -----------------------------------------------------------------
@@ -102,14 +120,16 @@ install_vibreur() {
 # --- CamGuard ----------------------------------------------------------------
 install_camguard() {
   echo; echo "${B}🚫📷 CamGuard${N}"
-  warn "CamGuard installe un service root qui coupe les pilotes caméra d'Apple. Ton mot de passe admin va être demandé."
+  warn "CamGuard installe un service root qui désactive et coupe les pilotes caméra d'Apple. Ton mot de passe admin va être demandé."
   "$SRC/camguard/install.sh"
-  if pgrep -x camguardd >/dev/null; then
+  local st="/Library/Application Support/CamGuard/status" u
+  u="$(sed -n 's/^updated=//p' "$st" 2>/dev/null || true)"
+  if [ -n "$u" ] && [ $(( $(date +%s) - u )) -le 5 ]; then
     ok "CamGuard est actif : caméra bloquée, même après redémarrage."
-    echo "  Pour l'autoriser : icône caméra dans la barre des menus → Autoriser (mot de passe)."
+    echo "  Pour l'autoriser : icône caméra dans la barre des menus → Autoriser la caméra (mot de passe)."
     warn "Garde quand même un cache sur ta caméra : aucun logiciel n'est infaillible."
   else
-    warn "Le service CamGuard ne tourne pas. Relance : $SRC/camguard/install.sh"
+    warn "Le service CamGuard ne répond pas. Relance la commande d'installation."
   fi
 }
 

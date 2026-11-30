@@ -1,11 +1,40 @@
 #!/bin/sh
-# CamGuard state switch. Root-owned. "block" may run without password (sudoers);
-# "allow" is not in sudoers, so it always needs the admin password.
+# CamGuard state switch. Owned by root, runs as root.
+#   camguard-ctl block                      (allowed without password through sudoers)
+#   camguard-ctl allow <minutes|boot>       (never in sudoers: always needs the admin password)
+# minutes: 1 to 1440. boot: until the next reboot (the daemon forces "blocked" at every boot).
+set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
-F="/Library/Application Support/CamGuard/state"
-case "$1" in
-  block) echo blocked > "$F" ;;
-  allow) echo allowed > "$F" ;;
-  *) echo "usage: camguard-ctl block|allow" >&2; exit 2 ;;
+umask 022
+D="/Library/Application Support/CamGuard"
+F="$D/state"
+
+usage() { echo "usage: camguard-ctl block | allow <minutes 1-1440 | boot>" >&2; exit 2; }
+
+case "${1:-}" in
+  block)
+    [ $# -eq 1 ] || usage
+    S="blocked" ;;
+  allow)
+    [ $# -eq 2 ] || usage
+    case "$2" in
+      boot) S="allowed 0" ;;
+      ''|*[!0-9]*) usage ;;
+      *)
+        [ ${#2} -le 4 ] || usage
+        M=$(expr "$2" + 0) || usage   # expr also fails on 0
+        [ "$M" -ge 1 ] && [ "$M" -le 1440 ] || usage
+        S="allowed $(( $(date +%s) + M * 60 ))" ;;
+    esac ;;
+  *) usage ;;
 esac
-chown root:wheel "$F"; chmod 644 "$F"
+
+[ "$(id -u)" -eq 0 ] || { echo "camguard-ctl doit tourner en root" >&2; exit 1; }
+[ -d "$D" ] && [ ! -L "$D" ] || { echo "dossier d'état CamGuard manquant" >&2; exit 1; }
+
+# Atomic replace inside the root-only folder.
+T="$(mktemp "$D/.state.XXXXXX")"
+printf '%s\n' "$S" > "$T"
+chown root:wheel "$T"
+chmod 644 "$T"
+mv -f "$T" "$F"

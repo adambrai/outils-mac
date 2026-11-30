@@ -1,7 +1,8 @@
 import AppKit
 
-// CamGuard menu bar remote. The blocking itself is done by the root daemon (camguardd);
-// this app only shows the state, switches it, and notifies blocked attempts.
+// CamGuard menu bar app. The blocking itself is done by the root daemon (camguardd).
+// This app shows what the daemon reports in its root-owned status file, compares it with the
+// cameras it can see itself, switches the state, and notifies blocked attempts.
 
 @discardableResult
 func run(_ path: String, _ args: [String]) -> Int32 {
@@ -14,30 +15,40 @@ func run(_ path: String, _ args: [String]) -> Int32 {
 }
 
 func notify(_ text: String) {
-    let safe = text.replacingOccurrences(of: "\\", with: "").replacingOccurrences(of: "\"", with: "'")
-    run("/usr/bin/osascript", ["-e", "display notification \"\(safe)\" with title \"CamGuard\" sound name \"Basso\""])
+    // sanitize() removes quotes and backslashes: the text cannot break out of the AppleScript string.
+    run("/usr/bin/osascript", ["-e", "display notification \"\(sanitize(text, max: 200))\" with title \"CamGuard\" sound name \"Basso\""])
 }
+
+func adminRun(_ command: String, prompt: String) -> Bool {
+    // Only fixed commands built in this file reach here, never text from outside.
+    let script = "do shell script \"\(command)\" with prompt \"\(prompt)\" with administrator privileges"
+    NSApp.activate(ignoringOtherApps: true)
+    return run("/usr/bin/osascript", ["-e", script]) == 0
+}
+
+enum Health { case ok, notInstalled, down, blind }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     var timer: Timer?
-    var shownState = ""
-    var eventsSize: UInt64 = 0
+    var eventsOffset: UInt64 = 0
     var blockedCount = 0
-    var lastAlert = Date.distantPast
-    var serviceUp = true
+    var lastNotice = Date.distantPast
+    var status: [String: String] = [:]
+    var health = Health.ok
+    var blindSince: Date?
+    var shownKey = ""
+    var alertShowing = false
     var ticks = 0
-    var warnedDown = false
 
-    var daemonInstalled: Bool { FileManager.default.fileExists(atPath: stateFile) }
-    var blocked: Bool { readState() != "allowed" }
+    var state: GuardState { readState() }
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        eventsSize = fileSize(eventsFile)
-        if blocked { run("/usr/bin/tccutil", ["reset", "Camera"]) }
-        serviceUp = daemonRunning()
+        eventsOffset = fileSize(eventsFile)
+        if state.blocked { run("/usr/bin/tccutil", ["reset", "Camera"]) }
+        cmioUseOwnThread()
+        updateHealth()
         refresh()
-        if !serviceUp { startService() }
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(timer!, forMode: .common)
     }
@@ -46,123 +57,194 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ((try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.uint64Value ?? 0
     }
 
-    func daemonRunning() -> Bool { run("/usr/bin/pgrep", ["-x", "camguardd"]) == 0 }
+    // MARK: Health: trust only the root-owned status file, and cross-check the cameras.
 
-    // Starts (or restarts) the root service. Needs the admin password.
-    @objc func startService() {
-        let cmd = "launchctl enable system/local.camguardd; launchctl bootstrap system /Library/LaunchDaemons/local.camguardd.plist 2>/dev/null; launchctl kickstart -k system/local.camguardd"
-        let script = "do shell script \"\(cmd)\" with prompt \"CamGuard veut démarrer la protection de la caméra.\" with administrator privileges"
-        NSApp.activate(ignoringOtherApps: true)
-        run("/usr/bin/osascript", ["-e", script])
-        usleep(500_000)
-        serviceUp = daemonRunning()
-        if serviceUp { warnedDown = false; notify("Protection caméra active.") }
-        refresh()
-    }
-
-    // Double-click on the Desktop icon while CamGuard is already running.
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        serviceUp = daemonRunning()
-        if serviceUp { notify(blocked ? "Protection active : caméra bloquée." : "Protection active : caméra autorisée.") }
-        else { startService() }
-        refresh()
-        return false
+    func updateHealth() {
+        let before = health
+        status = readStatus()
+        let now = Date().timeIntervalSince1970
+        if !FileManager.default.fileExists(atPath: stateDir) {
+            health = .notInstalled
+        } else if let t = Double(status["updated"] ?? ""), now - t <= 5 {
+            let daemonSees = max(Int(status["devices_watch"] ?? "") ?? -1, Int(status["devices_probe"] ?? "") ?? -1)
+            let iSee = cmioDevices().count
+            // The daemon cannot see a camera that this session sees: detection is blind
+            // (enforcement still runs). With launchd prevention on, both normally see none.
+            if iSee > 0 && daemonSees == 0 {
+                if blindSince == nil { blindSince = Date() }
+            } else {
+                blindSince = nil
+            }
+            health = (blindSince.map { Date().timeIntervalSince($0) > 15 } ?? false) ? .blind : .ok
+        } else {
+            health = .down
+        }
+        if health != before {
+            switch health {
+            case .down: notify("⚠️ Protection caméra ARRÊTÉE. Clique l'icône CamGuard pour la redémarrer.")
+            case .blind: notify("⚠️ CamGuard ne voit pas la caméra : seule la coupure des pilotes protège. Couvre la caméra par sécurité.")
+            default: break
+            }
+        }
     }
 
     func tick() {
         ticks += 1
-        if ticks % 4 == 0 {   // every 2 s
-            let up = daemonRunning()
-            if up != serviceUp {
-                serviceUp = up
-                if !up && !warnedDown {
-                    warnedDown = true
-                    notify("⚠️ Protection caméra ARRÊTÉE. Clique l'icône CamGuard pour la redémarrer.")
-                }
-                refresh()
-            }
-        }
+        if ticks % 2 == 0 { updateHealth() }
+        readEvents()
+        let key = "\(state.blocked)|\(state.allowUntil)|\(health)|\(blockedCount)|\(status["prevention"] ?? "")|\(status["kills"] ?? "")"
+        if key != shownKey { refresh() }
+    }
+
+    func readEvents() {
         let size = fileSize(eventsFile)
-        if size > eventsSize, let h = FileHandle(forReadingAtPath: eventsFile) {
-            h.seek(toFileOffset: eventsSize)
-            let text = String(data: h.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            try? h.close()
-            let lines = text.split(separator: "\n")
-            blockedCount += lines.count
-            // Lines starting with "!" are serious (unknown driver, or the cut failed): always shown.
-            for line in lines {
-                let msg = line.split(separator: "|", maxSplits: 1).last.map(String.init) ?? ""
-                guard msg.hasPrefix("!") else { continue }
-                notify("⚠️ " + msg.dropFirst())
-                if msg.contains("ALERTE") {
-                    let a = NSAlert()
-                    a.alertStyle = .critical
-                    a.messageText = "CamGuard n'arrive pas à couper la caméra"
-                    a.informativeText = String(msg.dropFirst()) + "\n\nCouvre la caméra et regarde si le voyant vert est allumé."
-                    NSApp.activate(ignoringOtherApps: true)
-                    a.runModal()
-                }
+        if size < eventsOffset { eventsOffset = 0 }   // the daemon rotated the file
+        guard size > eventsOffset, let h = FileHandle(forReadingAtPath: eventsFile) else { return }
+        h.seek(toFileOffset: eventsOffset)
+        let data = h.readDataToEndOfFile()
+        try? h.close()
+        // Only consume complete lines.
+        guard let lastNL = data.lastIndex(of: 0x0A) else { return }
+        eventsOffset += UInt64(lastNL - data.startIndex + 1)
+        let text = String(decoding: data[data.startIndex...lastNL], as: UTF8.self)
+        var lastInfo: String?
+        for line in text.split(separator: "\n") {
+            let f = line.split(separator: "|", maxSplits: 2).map(String.init)
+            guard f.count == 3 else { continue }
+            switch f[1] {
+            case "alert":
+                notify("⚠️ " + f[2])
+                showAlert(f[2])
+            case "warn":
+                notify("⚠️ " + f[2])
+            default:
+                if f[2].hasPrefix("Accès caméra bloqué") { blockedCount += 1 }
+                lastInfo = f[2]
             }
-            if let last = lines.last(where: { !$0.contains("|!") }), Date().timeIntervalSince(lastAlert) > 5 {
-                lastAlert = Date()
-                let who = last.split(separator: "|", maxSplits: 1).last.map(String.init) ?? "caméra"
-                notify("Accès caméra bloqué : \(who)")
-            }
-            shownState = ""   // force menu refresh for the counter
         }
-        eventsSize = size
-        if shownState != readState() { refresh() }
+        if let msg = lastInfo, Date().timeIntervalSince(lastNotice) > 5 {
+            lastNotice = Date()
+            notify(msg)
+        }
+    }
+
+    func showAlert(_ text: String) {
+        guard !alertShowing else { return }   // the timer keeps firing during a modal alert
+        alertShowing = true
+        let a = NSAlert()
+        a.alertStyle = .critical
+        a.messageText = "CamGuard n'arrive pas à couper la caméra"
+        a.informativeText = text + "\n\nCouvre la caméra et regarde si le voyant vert est allumé."
+        NSApp.activate(ignoringOtherApps: true)
+        a.runModal()
+        alertShowing = false
+    }
+
+    // MARK: Actions
+
+    @objc func startService() {
+        let cmd = "launchctl enable system/local.camguardd; launchctl bootstrap system /Library/LaunchDaemons/local.camguardd.plist 2>/dev/null; launchctl kickstart -k system/local.camguardd"
+        if adminRun(cmd, prompt: "CamGuard veut redémarrer la protection de la caméra.") {
+            usleep(1_500_000)
+            updateHealth()
+            if health == .ok { notify("Protection caméra active.") }
+        }
+        refresh()
     }
 
     @objc func block() {
-        run("/usr/bin/sudo", ["-n", "/usr/local/libexec/camguard-ctl", "block"])
+        if run("/usr/bin/sudo", ["-n", ctlPath, "block"]) != 0,
+           !adminRun("\(ctlPath) block", prompt: "CamGuard veut bloquer la caméra.") {
+            notify("⚠️ Impossible de bloquer la caméra.")
+        }
         run("/usr/bin/tccutil", ["reset", "Camera"])
         refresh()
     }
 
-    @objc func allow() {
-        // Admin password required: a script running as you cannot do this silently.
-        let script = "do shell script \"/usr/local/libexec/camguard-ctl allow\" with prompt \"CamGuard veut autoriser la caméra.\" with administrator privileges"
-        NSApp.activate(ignoringOtherApps: true)
-        run("/usr/bin/osascript", ["-e", script])
+    /// tag: minutes, 0 = until the next reboot.
+    @objc func allow(_ sender: NSMenuItem) {
+        let arg = sender.tag > 0 ? String(sender.tag) : "boot"
+        _ = adminRun("\(ctlPath) allow \(arg)", prompt: "CamGuard veut autoriser la caméra.")
         refresh()
     }
 
     @objc func quit() { exit(0) }
 
-    func refresh() {
-        shownState = readState()
-        let b = blocked
-        let img = NSImage(systemSymbolName: b ? "video.slash.fill" : "video.fill",
-                          accessibilityDescription: b ? "Caméra bloquée" : "Caméra autorisée")
-        item.button?.image = b ? img?.withSymbolConfiguration(.init(paletteColors: [.systemRed])) : img
-        item.button?.image?.isTemplate = !b
-        if !serviceUp {
-            item.button?.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Protection arrêtée")?
-                .withSymbolConfiguration(.init(paletteColors: [.systemOrange]))
+    // Double-click on the shortcut while CamGuard is already running.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        updateHealth()
+        switch health {
+        case .down: startService()
+        case .notInstalled: notify("Service non installé : relance l'installation.")
+        case .blind: notify("⚠️ Détection aveugle : seule la coupure des pilotes protège.")
+        case .ok: notify(state.blocked ? "Protection active : caméra bloquée." : "Protection active : caméra autorisée.")
         }
+        return false
+    }
+
+    // MARK: Menu
+
+    func refresh() {
+        let s = state
+        shownKey = "\(s.blocked)|\(s.allowUntil)|\(health)|\(blockedCount)|\(status["prevention"] ?? "")|\(status["kills"] ?? "")"
+        let warn = health != .ok
+        let symbol = warn ? "exclamationmark.triangle.fill" : (s.blocked ? "video.slash.fill" : "video.fill")
+        let img = NSImage(systemSymbolName: symbol, accessibilityDescription: s.blocked ? "Caméra bloquée" : "Caméra autorisée")
+        item.button?.image = (warn || s.blocked)
+            ? img?.withSymbolConfiguration(.init(paletteColors: [warn ? .systemOrange : .systemRed]))
+            : img
+        item.button?.image?.isTemplate = !(warn || s.blocked)
 
         let menu = NSMenu()
-        func label(_ s: String) { let i = NSMenuItem(title: s, action: nil, keyEquivalent: ""); i.isEnabled = false; menu.addItem(i) }
-        if !serviceUp {
-            label("⚠︎ Protection ARRÊTÉE")
-            let s = NSMenuItem(title: "Démarrer la protection… (mot de passe)", action: #selector(startService), keyEquivalent: "")
-            s.target = self
-            menu.addItem(s)
-            menu.addItem(.separator())
+        func label(_ text: String) { let i = NSMenuItem(title: text, action: nil, keyEquivalent: ""); i.isEnabled = false; menu.addItem(i) }
+        func action(_ text: String, _ sel: Selector, tag: Int = 0, key: String = "") -> NSMenuItem {
+            let i = NSMenuItem(title: text, action: sel, keyEquivalent: key); i.target = self; i.tag = tag; return i
         }
-        label(b ? "Caméra BLOQUÉE (même pour macOS)" : "Caméra autorisée")
+
+        switch health {
+        case .notInstalled:
+            label("⚠︎ Service non installé : relance l'installation")
+        case .down:
+            label("⚠︎ Protection ARRÊTÉE")
+            menu.addItem(action("Redémarrer la protection… (mot de passe)", #selector(startService)))
+        case .blind:
+            label("⚠︎ Détection aveugle : coupure des pilotes seule")
+        case .ok:
+            break
+        }
+        if health != .ok { menu.addItem(.separator()) }
+
+        if s.blocked {
+            label("Caméra BLOQUÉE (même pour macOS)")
+        } else if s.allowUntil > 0 {
+            let f = DateFormatter(); f.dateFormat = "HH:mm"
+            label("Caméra autorisée jusqu'à \(f.string(from: Date(timeIntervalSince1970: s.allowUntil)))")
+        } else {
+            label("Caméra autorisée jusqu'au redémarrage")
+        }
+        if health == .ok || health == .blind {
+            if status["prevention"] == "on" {
+                label("Pilotes caméra désactivés par CamGuard")
+            } else if let k = status["kills"], k != "0" {
+                label("Pilotes caméra coupés : \(k)")
+            }
+        }
         if blockedCount > 0 { label("Tentatives bloquées : \(blockedCount)") }
-        if !daemonInstalled { label("⚠︎ Service non installé : lance install.sh") }
         menu.addItem(.separator())
-        let t = b ? NSMenuItem(title: "Autoriser la caméra… (mot de passe)", action: #selector(allow), keyEquivalent: "")
-                  : NSMenuItem(title: "Bloquer la caméra", action: #selector(block), keyEquivalent: "")
-        t.target = self
-        menu.addItem(t)
+
+        if s.blocked {
+            let sub = NSMenu()
+            sub.addItem(action("15 minutes… (mot de passe)", #selector(allow(_:)), tag: 15))
+            sub.addItem(action("1 heure… (mot de passe)", #selector(allow(_:)), tag: 60))
+            sub.addItem(action("Jusqu'au redémarrage… (mot de passe)", #selector(allow(_:)), tag: 0))
+            let parent = NSMenuItem(title: "Autoriser la caméra", action: nil, keyEquivalent: "")
+            parent.submenu = sub
+            menu.addItem(parent)
+        } else {
+            menu.addItem(action("Bloquer la caméra", #selector(block)))
+        }
         menu.addItem(.separator())
-        let q = NSMenuItem(title: "Masquer l'icône (le blocage continue)", action: #selector(quit), keyEquivalent: "q")
-        q.target = self
-        menu.addItem(q)
+        menu.addItem(action("Masquer l'icône (le blocage continue)", #selector(quit), key: "q"))
         item.menu = menu
     }
 }
