@@ -13,11 +13,11 @@ REPO="adambrai/outils-mac"
 REF="v1.3"
 # >>> empreintes (générées par tools/empreintes.sh, ne pas modifier à la main)
 MANIFEST='
-cc5dda5dae20cfdaffcad54399d29e0ffb8c618aee1cfb74aacaa9f2a5a1380c  camguard/CMIO.swift
-ec2279b93e29e71b4623a754bb25f6091945cae18c8f230535bc2c2984c528e2  camguard/Info.plist
-5b4486985416a7e00643e0290ecf8696429d8541450bd598e4d64b75c2e080b8  camguard/app/main.swift
+b24ae533d18940dce3c95e65b44eedd7dfe5fe5746799967263ffefbee25c19d  camguard/CMIO.swift
+a88723dc42106ff6c70e33787636fd7884981e2b24eab7928009a915668b4a25  camguard/Info.plist
+c9a1ec77a356de84fa03bfe46a9d17a562d421623a0143bba2c9641454610fdc  camguard/app/main.swift
 a3b9b4291eb99e0ae0b5ef4adae7f9da4fb261ce92b23c309e40731a0652e3c0  camguard/camguard-ctl
-9caf2c8f4f867ad1f912bd005d9f7c4b8adaa52be721feb381793f7a5c8f7cf4  camguard/daemon/main.swift
+5f641c1b9e2a942ca812da0639a8abeba4c88af8bdae2f518f59a2789013ab0c  camguard/daemon/main.swift
 9bf45aab48afda2bc6afbf0122a6648c36b5b848134c760af0956f6f7064200d  camguard/install.sh
 82d621e28cda6d70da6839f5b87780fde9af20ea98f054a42f47ee355dbd6a45  camguard/iphone/creer-profil.sh
 4e417261c2964c626fc42e54b0812ed502116d696bea799d7ad990e6a57bbcbf  camguard/uninstall.sh
