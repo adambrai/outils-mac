@@ -500,19 +500,164 @@ func syncState() {
     let s = readState(raw)
     if s.blocked && raw.hasPrefix("allowed") {
         atomicWrite("blocked\n", to: stateFile)
-        recordEvent("info", "Autorisation terminée : caméra rebloquée")
+        pendingBlockReason = " : fin de l'autorisation"
         log("autorisation expirée : bloqué")
     }
     if currentBlocked != s.blocked {
+        let wasBlocked = currentBlocked
         currentBlocked = s.blocked
         episode = false; stage = 0
         if s.blocked {
             log("état : bloqué")
+            relaunchGeneration += 1        // cancels a camera restart still in progress
+            if wasBlocked == false {
+                // Drivers legitimately running during the allowed period are now cut: not an attack.
+                lastSelfTrigger = Date()
+                recordEvent("state", "Caméra bloquée" + (pendingBlockReason ?? ""))
+            }
+            schedulePrevention()
         } else {
-            let until = s.allowUntil > 0 ? "jusqu'à \(Date(timeIntervalSince1970: s.allowUntil))" : "jusqu'au redémarrage"
-            log("état : autorisé \(until)")
+            log("état : autorisé \(untilText(s))")
+            schedulePrevention()           // in launchd prevention mode, jobs must be back first (same queue)
+            scheduleRelaunch(s)
         }
-        schedulePrevention()
+        pendingBlockReason = nil
+    }
+}
+
+// MARK: - Allow: bring the camera back
+
+// While blocked, every camera driver is killed as soon as it starts. After enough of those deaths,
+// registerassistantservice (Apple's root service that registers camera extensions) stops asking
+// launchd to start cameracaptured, so no camera is published at all until it is reset — normally
+// by a reboot. "Allow" therefore has to undo that, in steps, stopping as soon as the camera is back:
+//   1. start cameracaptured directly;
+//   2. restart registerassistantservice (what a reboot does). launchctl refuses it under SIP
+//      (error 150), but a direct SIGKILL from root is allowed and launchd starts it again clean
+//      (verified on macOS 27.2.1: all cameras were published again within 5 s);
+//   3. start every camera job again.
+// Success means the camera an app of the logged-in user would use is visible again (checked by a
+// child that runs as that user, not as root). Nothing here changes a job's enabled/disabled setting.
+
+var pendingBlockReason: String? = nil
+var relaunchGeneration = 0
+var relaunchReport = "-"
+
+func untilText(_ s: GuardState) -> String {
+    guard s.allowUntil > 0 else { return "jusqu'au redémarrage" }
+    let f = DateFormatter()
+    f.dateFormat = "HH:mm"
+    return "jusqu'à " + f.string(from: Date(timeIntervalSince1970: s.allowUntil))
+}
+
+/// Real (non-virtual) cameras visible to the logged-in user right now, with their transport
+/// (built-in, USB...). nil = the check itself could not run.
+func cameraBack(_ uid: uid_t?, dropPrivileges: Bool) -> [String]? {
+    let p = Process()
+    if let u = uid {
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = ["asuser", String(u), selfPath, "--devices"] + (dropPrivileges ? [String(u)] : [])
+    } else {
+        p.executableURL = URL(fileURLWithPath: selfPath)
+        p.arguments = ["--devices"]
+    }
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return nil }
+    let deadline = Date().addingTimeInterval(4)
+    while p.isRunning && Date() < deadline { usleep(10_000) }
+    if p.isRunning { kill(p.processIdentifier, SIGKILL); return nil }
+    guard p.terminationStatus == 0 else { return nil }
+    let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    var found: [String] = []
+    for line in out.split(separator: "\n") {
+        let f = line.split(separator: "\t", maxSplits: 1).map(String.init)
+        guard f.count == 2 else { continue }
+        if f[0] == "bltn" || f[0] == "usb " { found.append(f[1]) }   // the Mac's own or a USB webcam
+    }
+    return found
+}
+
+func shortLabel(_ l: String) -> String { String(l.split(separator: ".").last ?? Substring(l)) }
+
+let registrarPath = "/System/Library/Frameworks/CoreMediaIO.framework/Versions/A/Resources/com.apple.cmio.registerassistantservice"
+
+/// Restart Apple's camera registration service. Returns a short report for the status file.
+func restartRegistrar() -> String {
+    let r = launchctl(["kickstart", "-k", "system/com.apple.cmio.registerassistantservice"])
+    if r == 0 { return "registerassistant=0" }
+    // Only that exact root process, identified by its full path.
+    let victims = allProcs().filter { $0.uid == 0 && $0.path == registrarPath }
+    var killed = 0
+    for p in victims {
+        guard let now = bsdInfo(p.pid), now.uid == 0, now.start == p.start else { continue }
+        if kill(p.pid, SIGKILL) == 0 { killed += 1 }
+    }
+    usleep(300_000)
+    // It is started on demand; make sure it is running again.
+    let k = launchctl(["kickstart", "system/com.apple.cmio.registerassistantservice"])
+    return "registerassistant=\(r) arrêt-direct=\(killed) relance=\(k)"
+}
+
+func scheduleRelaunch(_ s: GuardState) {
+    relaunchGeneration += 1
+    let gen = relaunchGeneration
+    let uid = consoleUID()
+    let until = untilText(s)
+    pq.async {
+        let deadline = Date().addingTimeInterval(25)
+        var steps: [String] = []
+        var cams: [String] = []
+        var drop = true
+        func go() -> Bool { !readState().blocked && Date() < deadline }
+        func waitForCamera(_ seconds: Double) -> Bool {
+            let end = min(deadline, Date().addingTimeInterval(seconds))
+            repeat {
+                if readState().blocked { return false }
+                var r = cameraBack(uid, dropPrivileges: drop)
+                if r == nil && drop {
+                    drop = false                          // could not switch to the user: say so
+                    steps.append("vérif-en-root")
+                    r = cameraBack(uid, dropPrivileges: false)
+                }
+                cams = r ?? []
+                if !cams.isEmpty { return true }
+                usleep(500_000)
+            } while Date() < end
+            return false
+        }
+        var ok = waitForCamera(1)
+        if !ok && go() {
+            steps.append("cameracaptured=\(launchctl(["kickstart", "system/com.apple.cameracaptured"]))")
+            ok = waitForCamera(4)
+        }
+        if !ok && go() {
+            steps.append(restartRegistrar())
+            ok = waitForCamera(8)
+        }
+        if !ok && go() {
+            for l in systemJobs where loaded("system/\(l)") {
+                steps.append("\(shortLabel(l))=\(launchctl(["kickstart", "system/\(l)"]))")
+            }
+            if let u = uid {
+                for l in userJobs where loaded("gui/\(u)/\(l)") {
+                    steps.append("\(shortLabel(l))=\(launchctl(["kickstart", "gui/\(u)/\(l)"]))")
+                }
+            }
+            ok = waitForCamera(8)
+        }
+        let report = (steps.isEmpty ? "déjà là" : steps.joined(separator: " ")) + (ok ? " -> ok" : " -> échec")
+        q.async {
+            relaunchReport = report
+            log("autorisation : relance caméra \(report)")
+            guard gen == relaunchGeneration, currentBlocked == false else { return }
+            if ok {
+                recordEvent("state", "Caméra autorisée \(until) : \(cams.joined(separator: ", ")) prête. Si une app était déjà ouverte, rouvre-la.")
+            } else {
+                recordEvent("warn", "Caméra autorisée \(until), mais macOS ne la rend pas encore. Rouvre l'app dans un instant ; sinon redémarre le Mac.")
+            }
+        }
     }
 }
 
@@ -549,6 +694,7 @@ func writeStatus() {
     last_kill=\(lastKillAt.map { Int($0.timeIntervalSince1970) } ?? 0)
     last_killed=\(sanitize(lastKilled))
     late_ticks=\(lateTicks)
+    relaunch=\(sanitize(relaunchReport, max: 300))
     watcher_restarts=\(max(0, watcherStarts - 1))
 
     """
@@ -561,7 +707,7 @@ func checkRequests() {
     for i in items { unlink(requestsDir + "/" + i) }
     if rawState() != "blocked" {
         atomicWrite("blocked\n", to: stateFile)
-        recordEvent("info", "Caméra bloquée à la demande")
+        pendingBlockReason = " à ta demande"
         log("blocage demandé")
     }
 }
@@ -720,6 +866,17 @@ func runDaemon() -> Never {
 let args = CommandLine.arguments
 if args.contains("--probe") {
     runProbe()
+} else if let i = args.firstIndex(of: "--devices") {
+    // With a uid (and started as root): become that user for good before touching CoreMediaIO,
+    // so the check sees what that user's apps see and nothing the user controls runs as root.
+    if i + 1 < args.count, getuid() == 0 || geteuid() == 0 {
+        guard let u = uid_t(args[i + 1]), u != 0, let pw = getpwuid(u),
+              initgroups(pw.pointee.pw_name, Int32(bitPattern: pw.pointee.pw_gid)) == 0,
+              setgid(pw.pointee.pw_gid) == 0, setuid(u) == 0,
+              getuid() == u, geteuid() == u, setuid(0) != 0 else { exit(1) }
+    }
+    for id in cmioDevices() { print("\(fourCC(transportType(id)))\t\(sanitize(deviceName(id)))") }
+    exit(0)
 } else if args.contains("--watch") {
     runWatcher()
 } else if args.contains("--targets") {

@@ -126,6 +126,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 showAlert(f[2])
             case "warn":
                 notify("⚠️ " + f[2])
+            case "state":
+                notify(f[2])   // camera allowed / blocked: always shown, never merged with attempts
             default:
                 if f[2].hasPrefix("Accès caméra bloqué") { blockedCount += 1 }
                 lastInfo = f[2]
@@ -178,7 +180,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// tag: minutes, 0 = until the next reboot.
     @objc func allow(_ sender: NSMenuItem) {
         let arg = sender.tag > 0 ? String(sender.tag) : "boot"
-        _ = adminRun("\(ctlPath) allow \(arg)", prompt: "CamGuard veut autoriser la caméra.")
+        if adminRun("\(ctlPath) allow \(arg)", prompt: "CamGuard veut autoriser la caméra.") {
+            notify("Caméra en cours de réactivation : redémarrage des pilotes…")
+        }
         refresh()
     }
 

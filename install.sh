@@ -10,7 +10,7 @@
 set -euo pipefail
 
 REPO="adambrai/outils-mac"
-REF="v1.2"
+REF="v1.3"
 # >>> empreintes (générées par tools/empreintes.sh, ne pas modifier à la main)
 MANIFEST='
 cc5dda5dae20cfdaffcad54399d29e0ffb8c618aee1cfb74aacaa9f2a5a1380c  camguard/CMIO.swift

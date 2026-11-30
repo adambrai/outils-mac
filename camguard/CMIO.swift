@@ -41,6 +41,21 @@ func runningCameras(_ devices: [CMIOObjectID]) -> [String] {
     }
 }
 
+/// kCMIODevicePropertyTransportType ('tran'): 'bltn' built-in, 'usb ', 'virt' virtual, ...
+func transportType(_ id: CMIOObjectID) -> UInt32 {
+    var a = addr(0x7472616E)
+    var value: UInt32 = 0
+    var used: UInt32 = 0
+    guard CMIOObjectGetPropertyData(id, &a, 0, nil, UInt32(MemoryLayout<UInt32>.size), &used, &value) == 0 else { return 0 }
+    return value
+}
+
+func fourCC(_ v: UInt32) -> String {
+    let bytes = [24, 16, 8, 0].map { UInt8((v >> UInt32($0)) & 0xFF) }
+    guard bytes.allSatisfy({ $0 >= 32 && $0 < 127 }) else { return "????" }
+    return String(decoding: bytes, as: UTF8.self)
+}
+
 /// Lets CoreMediaIO deliver its notifications on its own thread instead of the main run loop,
 /// so a long-running process keeps an up-to-date view of the cameras.
 func cmioUseOwnThread() {
