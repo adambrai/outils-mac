@@ -446,7 +446,9 @@ func noteKills(_ k: [String]) {
             recordEvent("warn", "Accès direct à une webcam USB coupé : \(name.dropFirst(4))")
             log("ACCÈS USB DIRECT coupé : \(name)")
         } else {
-            recordEvent("info", "Accès caméra bloqué : pilote \(name) démarré puis coupé")
+            // Level "kill": counted by the menu, summarised at most every 10 min (macOS itself
+            // retries camera registration in bursts, so one notification per kill is noise).
+            recordEvent("kill", "Accès caméra bloqué : pilote \(name) démarré puis coupé")
             log("pilote démarré puis coupé : \(name)")
         }
     }

@@ -5,7 +5,7 @@
   <key>CFBundleName</key><string>CamGuard</string>
   <key>CFBundleExecutable</key><string>CamGuard</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.3</string>
+  <key>CFBundleShortVersionString</key><string>1.4</string>
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict></plist>

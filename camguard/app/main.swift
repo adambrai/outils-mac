@@ -31,6 +31,21 @@ func adminRun(_ command: String, prompt: String) -> Bool {
 
 enum Health { case ok, notInstalled, down, blind }
 
+/// Number of real cameras a brand-new process sees (the root helper, run as this user).
+func freshCameraCount() -> Int {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: helperDir + "/camguardd")
+    p.arguments = ["--devices"]
+    p.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return 0 }
+    p.waitUntilExit()
+    let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    return out.split(separator: "\n").filter { $0.hasPrefix("bltn") || $0.hasPrefix("usb ") }.count
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     var timer: Timer?
@@ -44,6 +59,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var alertShowing = false
     var ticks = 0
     var wasBlocked: Bool?
+    var killsSinceSummary = 0
+    var lastSummary = Date()
+    var lastFreshCheck = Date.distantPast
+    var freshCount = 0
 
     var state: GuardState { readState() }
 
@@ -71,7 +90,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             health = .notInstalled
         } else if let t = Double(status["updated"] ?? ""), now - t <= 5 {
             let daemonSees = max(Int(status["devices_watch"] ?? "") ?? -1, Int(status["devices_probe"] ?? "") ?? -1)
-            let iSee = cmioDevices().count
+            // A long-running process keeps an old camera list: ask a fresh one every 5 s.
+            if Date().timeIntervalSince(lastFreshCheck) > 5 {
+                lastFreshCheck = Date()
+                freshCount = freshCameraCount()
+            }
+            let iSee = freshCount
             // The daemon cannot see a camera that this session sees: detection is blind
             // (enforcement still runs). With launchd prevention on, both normally see none.
             if iSee > 0 && daemonSees == 0 {
@@ -128,10 +152,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 notify("⚠️ " + f[2])
             case "state":
                 notify(f[2])   // camera allowed / blocked: always shown, never merged with attempts
+            case "kill":
+                blockedCount += 1
+                killsSinceSummary += 1
             default:
                 if f[2].hasPrefix("Accès caméra bloqué") { blockedCount += 1 }
                 lastInfo = f[2]
             }
+        }
+        if killsSinceSummary > 0 && Date().timeIntervalSince(lastSummary) > 600 {
+            notify("\(killsSinceSummary) démarrage(s) de pilote caméra bloqué(s) ces 10 dernières minutes.")
+            killsSinceSummary = 0
+            lastSummary = Date()
         }
         if let msg = lastInfo, Date().timeIntervalSince(lastNotice) > 5 {
             lastNotice = Date()
@@ -245,7 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 label("Pilotes caméra coupés : \(k)")
             }
         }
-        if blockedCount > 0 { label("Tentatives bloquées : \(blockedCount)") }
+        if blockedCount > 0 { label("Démarrages de caméra bloqués : \(blockedCount)") }
         menu.addItem(.separator())
 
         if s.blocked {
