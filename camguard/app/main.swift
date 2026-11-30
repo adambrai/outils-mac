@@ -9,6 +9,9 @@ func run(_ path: String, _ args: [String]) -> Int32 {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: path)
     p.arguments = args
+    // Never pass on this app's environment: it comes from the user's launchd domain, which any
+    // process of the account can change, and osascript's admin mode runs a root shell with it.
+    p.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "fr_FR.UTF-8"]
     p.standardOutput = FileHandle.nullDevice
     p.standardError = FileHandle.nullDevice
     do { try p.run(); p.waitUntilExit(); return p.terminationStatus } catch { return -1 }
@@ -40,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var shownKey = ""
     var alertShowing = false
     var ticks = 0
+    var wasBlocked: Bool?
 
     var state: GuardState { readState() }
 
@@ -90,6 +94,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func tick() {
         ticks += 1
+        // Whenever the camera goes back to blocked (menu, expiry, request), apps lose the camera
+        // permission they were given meanwhile and must ask again.
+        let b = state.blocked
+        if b && wasBlocked == false { run("/usr/bin/tccutil", ["reset", "Camera"]) }
+        wasBlocked = b
         if ticks % 2 == 0 { updateHealth() }
         readEvents()
         let key = "\(state.blocked)|\(state.allowUntil)|\(health)|\(blockedCount)|\(status["prevention"] ?? "")|\(status["kills"] ?? "")"
@@ -153,8 +162,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func block() {
-        if run("/usr/bin/sudo", ["-n", ctlPath, "block"]) != 0,
-           !adminRun("\(ctlPath) block", prompt: "CamGuard veut bloquer la caméra.") {
+        // Blocking needs no password: drop a request, the root service applies it within 100 ms.
+        let dropped = FileManager.default.createFile(atPath: requestsDir + "/" + UUID().uuidString, contents: nil)
+        var done = false
+        if dropped {
+            for _ in 0..<20 where !done { usleep(100_000); done = state.blocked }
+        }
+        if !done, !adminRun("\(ctlPath) block", prompt: "CamGuard veut bloquer la caméra.") {
             notify("⚠️ Impossible de bloquer la caméra.")
         }
         run("/usr/bin/tccutil", ["reset", "Camera"])
@@ -167,8 +181,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = adminRun("\(ctlPath) allow \(arg)", prompt: "CamGuard veut autoriser la caméra.")
         refresh()
     }
-
-    @objc func quit() { exit(0) }
 
     // Double-click on the shortcut while CamGuard is already running.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -244,7 +256,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(action("Bloquer la caméra", #selector(block)))
         }
         menu.addItem(.separator())
-        menu.addItem(action("Masquer l'icône (le blocage continue)", #selector(quit), key: "q"))
+        label("Seul témoin sûr : le voyant vert de la caméra")
+        label("CamGuard ne demande ton mot de passe que si TU cliques Autoriser")
         item.menu = menu
     }
 }

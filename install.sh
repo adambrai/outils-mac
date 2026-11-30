@@ -10,7 +10,7 @@
 set -euo pipefail
 
 REPO="adambrai/outils-mac"
-REF="v1.1"
+REF="v1.2"
 # >>> empreintes (générées par tools/empreintes.sh, ne pas modifier à la main)
 MANIFEST='
 aa6b16e6f0b8dbdd6f3114c23d632bbc9fd8283fdb75281731b0b181dd5634fb  camguard/CMIO.swift
@@ -69,6 +69,18 @@ if ! xcrun --find swiftc >/dev/null 2>&1; then
 fi
 
 # --- Code source : le dossier du script, sinon téléchargé depuis GitHub -------
+# verify <dossier> <préfixe> : compare chaque fichier (du préfixe) aux empreintes de la version REF.
+verify() {
+  local base="$1" prefix="$2" bad=0 sum file got
+  while read -r sum file; do
+    [ -n "${file:-}" ] || continue
+    case "$file" in "$prefix"*) ;; *) continue ;; esac
+    got="$(shasum -a 256 "$base/$file" 2>/dev/null | cut -d' ' -f1 || true)"
+    [ "$got" = "$sum" ] || { warn "$file ne correspond pas à la version $REF"; bad=1; }
+  done <<< "$MANIFEST"
+  return $bad
+}
+DOWNLOADED=0
 SRC=""
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "$(dirname "${BASH_SOURCE[0]}")/vibreur/main.swift" ]; then
   SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -79,14 +91,9 @@ else
   curl -fsSL "https://github.com/$REPO/archive/refs/tags/$REF.tar.gz" | tar -xz -C "$TMP"
   SRC="$(echo "$TMP"/outils-mac-*)"
   [ -d "$SRC" ] || die "Archive inattendue."
+  DOWNLOADED=1
   say "Vérification des empreintes"
-  bad=0
-  while read -r sum file; do
-    [ -n "${file:-}" ] || continue
-    got="$(shasum -a 256 "$SRC/$file" 2>/dev/null | cut -d' ' -f1 || true)"
-    [ "$got" = "$sum" ] || { warn "$file ne correspond pas à la version $REF"; bad=1; }
-  done <<< "$MANIFEST"
-  [ $bad -eq 0 ] || die "Fichiers différents de la version publiée : installation annulée."
+  verify "$SRC" "" || die "Fichiers différents de la version publiée : installation annulée."
   ok "Fichiers conformes à la version $REF"
 fi
 
@@ -133,7 +140,19 @@ install_vibreur() {
 install_camguard() {
   echo; echo "${B}🚫📷 CamGuard${N}"
   warn "CamGuard installe un service root qui désactive et coupe les pilotes caméra d'Apple. Ton mot de passe admin va être demandé."
-  "$SRC/camguard/install.sh"
+  # On ne lance jamais du code root depuis un dossier que ton compte peut modifier : copie dans un
+  # dossier root, nouvelle vérification des empreintes là-bas, puis installation depuis cette copie.
+  local RS
+  sudo -v
+  RS="$(sudo mktemp -d /private/var/tmp/outils-mac.XXXXXX)"
+  sudo chmod 755 "$RS"
+  sudo cp -R "$SRC/camguard" "$RS/"
+  if [ "$DOWNLOADED" -eq 1 ]; then
+    verify "$RS" camguard/ || { sudo rm -rf "$RS"; die "Fichiers CamGuard modifiés pendant l'installation : annulé."; }
+  fi
+  CAMGUARD_KEEP_SUDO=1 "$RS/camguard/install.sh" || { sudo rm -rf "$RS"; sudo -k; die "Installation de CamGuard échouée."; }
+  sudo rm -rf "$RS"
+  sudo -k
   local st="/Library/Application Support/CamGuard/status" u
   u="$(sed -n 's/^updated=//p' "$st" 2>/dev/null || true)"
   if [ -n "$u" ] && [ $(( $(date +%s) - u )) -le 5 ]; then

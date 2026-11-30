@@ -12,6 +12,12 @@ cd "$(dirname "$0")"
 [ "$(id -u)" -ne 0 ] || { echo "Lance ce script SANS sudo (il le demandera)."; exit 1; }
 ME_UID="$(id -u)"
 
+# Lancé depuis un dossier que ton compte peut modifier, ce script ne peut pas savoir si un programme
+# l'a modifié avant toi : la commande d'installation en ligne, elle, vérifie chaque fichier.
+if [ "$(stat -f %u .)" != 0 ]; then
+  echo "ℹ︎ Installation depuis un dossier modifiable par ton compte : fais-le seulement sur un Mac sain."
+fi
+
 HELPERS=/Library/PrivilegedHelperTools
 STATE_DIR="/Library/Application Support/CamGuard"
 APP="$STATE_DIR/CamGuard.app"
@@ -49,7 +55,7 @@ sudo -v
 
 STAGE="$(sudo mktemp -d /private/var/tmp/camguard.XXXXXX)"
 sudo chmod 700 "$STAGE"
-cleanup() { sudo rm -rf "$STAGE"; sudo -k; }
+cleanup() { sudo rm -rf "$STAGE"; [ -n "${CAMGUARD_KEEP_SUDO:-}" ] || sudo -k; }
 trap cleanup EXIT
 # Si une étape échoue après l'arrêt de l'ancien service, on le relance quoi qu'il arrive.
 restore() { sudo launchctl bootstrap system "$DAEMON_PLIST" 2>/dev/null || true; }
@@ -74,9 +80,6 @@ sudo codesign -s - -f -o runtime "$STAGE/out/CamGuard.app" >/dev/null 2>&1
 sudo "$STAGE/out/camguardd" --probe | grep -q '^#[0-9]' || { echo "✗ Le service compilé ne répond pas : installation annulée."; exit 1; }
 
 echo "→ Préparation de la configuration"
-# Tout compte local peut BLOQUER sans mot de passe. AUTORISER demande toujours le mot de passe admin.
-printf '%%staff ALL=(root) NOPASSWD: %s/camguard-ctl block\n' "$HELPERS" | sudo tee "$STAGE/sudoers" >/dev/null
-sudo visudo -cf "$STAGE/sudoers" >/dev/null
 sudo tee "$STAGE/daemon.plist" >/dev/null <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -85,6 +88,7 @@ sudo tee "$STAGE/daemon.plist" >/dev/null <<PLIST
   <key>ProgramArguments</key><array><string>$HELPERS/camguardd</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>$LOG</string>
   <key>StandardErrorPath</key><string>$LOG</string>
 </dict></plist>
@@ -96,7 +100,7 @@ sudo tee "$STAGE/agent.plist" >/dev/null <<PLIST
   <key>Label</key><string>local.camguard</string>
   <key>ProgramArguments</key><array><string>$APP/Contents/MacOS/CamGuard</string></array>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>KeepAlive</key><true/>
   <key>LimitLoadToSessionType</key><string>Aqua</string>
   <key>ProcessType</key><string>Interactive</string>
 </dict></plist>
@@ -116,7 +120,9 @@ sudo ditto "$STAGE/out/CamGuard.app" "$APP.new"
 sudo chown -R root:wheel "$APP.new"
 sudo rm -rf "$APP"
 sudo mv "$APP.new" "$APP"
-sudo install -o root -g wheel -m 440 "$STAGE/sudoers" /private/etc/sudoers.d/camguard
+# Plus de règle sudo : bloquer passe par la boîte de dépôt du service, autoriser par le mot de passe.
+sudo rm -f /private/etc/sudoers.d/camguard
+sudo install -d -o root -g wheel -m 1733 "$STATE_DIR/requests"
 sudo install -o root -g wheel -m 644 "$STAGE/newsyslog.conf" /private/etc/newsyslog.d/camguard.conf
 sudo install -o root -g wheel -m 644 "$STAGE/agent.plist" "$AGENT_PLIST"
 sudo touch "$LOG"

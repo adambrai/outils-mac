@@ -56,6 +56,7 @@ let stateDir = "/Library/Application Support/CamGuard"
 let stateFile = stateDir + "/state"     // "blocked" | "allowed <unix expiry, 0 = until reboot>"
 let eventsFile = stateDir + "/events"   // one line per event: "<unix>|<info|warn|alert>|<text>"
 let statusFile = stateDir + "/status"   // key=value lines, rewritten every second by camguardd
+let requestsDir = stateDir + "/requests" // drop box (mode 1733): any account can ask for "blocked"
 let helperDir = "/Library/PrivilegedHelperTools"
 let ctlPath = helperDir + "/camguard-ctl"
 
