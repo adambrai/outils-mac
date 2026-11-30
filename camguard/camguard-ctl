@@ -1,0 +1,11 @@
+#!/bin/sh
+# CamGuard state switch. Root-owned. "block" may run without password (sudoers);
+# "allow" is not in sudoers, so it always needs the admin password.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+F="/Library/Application Support/CamGuard/state"
+case "$1" in
+  block) echo blocked > "$F" ;;
+  allow) echo allowed > "$F" ;;
+  *) echo "usage: camguard-ctl block|allow" >&2; exit 2 ;;
+esac
+chown root:wheel "$F"; chmod 644 "$F"
